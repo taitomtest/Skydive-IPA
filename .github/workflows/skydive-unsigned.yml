@@ -1,0 +1,75 @@
+name: Build Skydive IPA
+on:
+  push:
+    paths:
+      - '.github/workflows/skydive-unsigned.yml'
+  workflow_dispatch:
+    inputs:
+      bundle:
+        description: 'Main Bundle ID (use your profile ID if known)'
+        required: true
+        default: 'com.vantai.skydive'
+permissions:
+  contents: read
+jobs:
+  ipa:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: JuanQuenga/skydive-ios
+          ref: main
+          persist-credentials: false
+      - name: Prepare tools
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          xcodebuild -version
+          command -v xcodegen || brew install xcodegen
+          command -v rg || brew install ripgrep
+          if ! command -v rustup; then
+            brew install rustup
+            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Build for iPhone without signing
+        env:
+          BUNDLE: ${{ inputs.bundle || 'com.vantai.skydive' }}
+        run: |
+          set -euo pipefail
+          [[ "$BUNDLE" =~ ^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$ ]]
+          cp Config/Local.xcconfig.example Config/Local.xcconfig
+          printf '\nPROBE_BUNDLE_ID = %s\nPROBE_TEAM = ABCDE12345\n' "$BUNDLE" >> Config/Local.xcconfig
+          bash Scripts/build-macos.sh
+      - name: Package and verify IPA
+        run: |
+          set -euo pipefail
+          src=.build/DerivedData/Build/Products/Debug-iphoneos/CellUseDemo.app
+          test -s "$src/Info.plist"
+          mkdir -p "$RUNNER_TEMP/output/Payload"
+          cp -R "$src" "$RUNNER_TEMP/output/Payload/"
+          cd "$RUNNER_TEMP/output"
+          python3 - <<'PY'
+          import pathlib, plistlib
+          app = pathlib.Path('Payload/CellUseDemo.app')
+          def check(path):
+              info = plistlib.loads((path/'Info.plist').read_bytes())
+              if not (path/info['CFBundleExecutable']).is_file():
+                  raise SystemExit(f'Missing executable: {path}')
+              return info['CFBundleIdentifier']
+          host = check(app)
+          ids = {check(p) for p in app.glob('PlugIns/*.appex')}
+          if not {host+'.activity', host+'.tunnel'} <= ids:
+              raise SystemExit(f'Unexpected extensions: {ids}')
+          print(host, sorted(ids))
+          PY
+          zip -qry Skydive-unsigned.ipa Payload
+          unzip -tq Skydive-unsigned.ipa
+          cp Skydive-unsigned.ipa "$GITHUB_WORKSPACE/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Skydive-unsigned
+          path: Skydive-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
